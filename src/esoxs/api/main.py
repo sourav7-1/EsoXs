@@ -9,6 +9,8 @@ POST /v1/recognize        {"image": base64, "regions": [{x, y, w, h}] | null, "n
 POST /v1/recognize/file   raw image bytes as the body (Content-Type image/*), ?nbest=&deskew=
     -> the full result: {"model", "status", "text", "confidence", "deskew_degrees", "lines"}
 GET  /health              -> {"model", "status", "device"}
+    status is read live from the registry. If the loaded version is rejected or retired
+    while the service runs, every endpoint answers 503 until it is restarted on another.
 
 The service keeps nothing: no image, crop or text is written to disk or logged. It has no
 authentication; run it on an internal network only.
@@ -22,11 +24,13 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 from esoxs.core.detection import Box
 from esoxs.core.pipeline import HandwritingRecognizer, open_image
+from esoxs.models.registry import ModelNotFoundError
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_REGIONS = 40
@@ -58,6 +62,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Esoxs", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+
+@app.exception_handler(ModelNotFoundError)
+def _model_unusable(_: Request, exc: ModelNotFoundError) -> JSONResponse:
+    """The loaded version was rejected or retired after start: stop serving it."""
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 def _image(raw: bytes) -> Image.Image:

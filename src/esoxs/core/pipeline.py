@@ -23,7 +23,7 @@ from esoxs.core.detection import Box, detect_lines
 from esoxs.core.postprocessing import clean
 from esoxs.core.preprocessing import prepare
 from esoxs.core.recognition import Recogniser, load
-from esoxs.models.registry import resolve
+from esoxs.models.registry import check_usable, resolve
 
 PAD = 0.01  # around each box, as a fraction of the image; same as the training crops
 ImageInput = str | Path | bytes | Image.Image
@@ -92,13 +92,21 @@ class HandwritingRecognizer:
         path = resolve(model, models_dir)
         card_path = path / "model_card.json"
         card = json.loads(card_path.read_text(encoding="utf-8")) if card_path.is_file() else {}
+        self.path = path
+        self.name = model
         self.version: str = card.get("version", path.name)
-        self.status: str = card.get("status", "untracked")
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         self.batch_size = batch_size
         self.model: Recogniser = load(path)
         self.model.to(self.device)
         self.model.train(False)
+
+    @property
+    def status(self) -> str:
+        """The registry's status now, not at load time.
+        Raises ModelNotFoundError once the version is rejected or retired.
+        ponytail: re-reads registry.json per call; cache with an mtime check if it shows."""
+        return check_usable(self.path, self.name)
 
     def _read(self, image: Image.Image, boxes: Sequence[Box], nbest: int) -> list[Line]:
         if not boxes:
@@ -120,13 +128,14 @@ class HandwritingRecognizer:
         nbest: int = 1,
         deskew: bool = True,
     ) -> Result:
+        status = self.status  # refuses before reading if the model was rejected meanwhile
         img = open_image(image)
         if regions is not None:
             page = ImageOps.exif_transpose(img).convert("RGB")
-            return Result(self.version, self.status, self._read(page, regions, nbest))
+            return Result(self.version, status, self._read(page, regions, nbest))
         page, angle = prepare(img, deskew_page=deskew)
         lines = self._read(page, detect_lines(page), nbest)
-        return Result(self.version, self.status, lines, angle)
+        return Result(self.version, status, lines, angle)
 
     def predict_batch(self, images: Iterable[ImageInput], **kw: Any) -> list[Result]:
         return [self.predict(x, **kw) for x in images]

@@ -7,6 +7,10 @@ Statuses: experimental (every new run) -> candidate (beat the current model on a
 independent evaluation; needs evidence) -> rejected / retired. An alias ("general",
 "healthio-rx") names the version an application should load. Nothing here certifies a
 model for any use: that judgement belongs to the application owner.
+
+registry.json is the source of truth for status; a model_card.json only seeds a version
+the registry has not seen yet. Rejected and retired versions never load, whether named by
+alias, version id or checkpoint path.
 """
 
 import json
@@ -16,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 STATUSES = ("experimental", "candidate", "rejected", "retired")
+UNUSABLE = ("rejected", "retired")
+UNTRACKED = "untracked"  # a checkpoint directory outside any registry
 DEFAULT_DIR = Path("checkpoints")
 
 
@@ -72,21 +78,44 @@ def set_alias(root: Path, name: str, version: str) -> None:
     entry = reg["versions"].get(version)
     if entry is None:
         raise SystemExit(f"unknown version {version}")
-    if entry["status"] in ("rejected", "retired"):
+    if entry["status"] in UNUSABLE:
         raise SystemExit(f"{version} is {entry['status']}; it cannot be given an alias")
     reg["aliases"][name] = version
     _write(root, reg)
 
 
+def status_of(checkpoint: Path) -> str:
+    """Live registry status of a checkpoint directory (<root>/<version>/best), or
+    'untracked' when the directory is not part of a registry."""
+    version_dir = checkpoint.resolve().parent
+    if checkpoint.resolve().name != "best" or not (version_dir / "model_card.json").is_file():
+        return UNTRACKED
+    entry = read(version_dir.parent)["versions"].get(version_dir.name)
+    return str(entry["status"]) if entry else UNTRACKED
+
+
+def check_usable(checkpoint: Path, name: str | Path) -> str:
+    """The checkpoint's status; ModelNotFoundError if it is rejected or retired."""
+    status = status_of(checkpoint)
+    if status in UNUSABLE:
+        raise ModelNotFoundError(
+            f"model {str(name)!r} ({checkpoint.parent.name}) is {status} in the registry and "
+            "cannot be loaded. Point the alias at a usable version."
+        )
+    return status
+
+
 def resolve(model: str | Path, root: str | Path | None = None) -> Path:
-    """A checkpoint directory from a path, an alias or a version id."""
+    """A usable checkpoint directory from a path, an alias or a version id."""
     path = Path(model)
     if (path / "htr.json").is_file():
+        check_usable(path, model)
         return path
     base = models_dir(root)
     reg = read(base) if base.is_dir() else {"versions": {}, "aliases": {}}
     version = reg["aliases"].get(str(model), str(model))
     if version in reg["versions"] and (base / version / "best" / "htr.json").is_file():
+        check_usable(base / version / "best", model)
         return base / version / "best"
     raise ModelNotFoundError(
         f"no model named {str(model)!r} in {base.resolve()}. Esoxs ships without trained "

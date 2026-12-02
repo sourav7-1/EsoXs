@@ -7,7 +7,9 @@
     esoxs registry list|status|alias ...
     esoxs serve [--model general] [--port 8090]
 
-`predict` prints one JSON object per image (JSON Lines); --text prints the text only.
+`predict` prints one JSON object per image (JSON Lines, UTF-8, Bangla kept as is);
+--text prints the text only. An image that fails is reported on stderr and the batch goes
+on (exit code 1); a model that is missing or rejected stops it (exit code 2).
 """
 
 import argparse
@@ -30,8 +32,12 @@ def _predict(args: argparse.Namespace) -> int:
     for image in args.images:
         try:
             result = rec.predict(image, nbest=args.nbest, deskew=not args.no_deskew)
-        except OSError as exc:  # unreadable file: report it and go on with the batch
-            print(json.dumps({"image": str(image), "error": str(exc)}), file=sys.stderr)
+        except registry.ModelNotFoundError as exc:  # rejected mid-batch: stop, do not go on
+            print(f"esoxs: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # one bad image (unreadable, too large...) never ends the batch
+            error = {"image": str(image), "error": f"{type(exc).__name__}: {exc}"}
+            print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
             failed += 1
             continue
         if args.text:
@@ -57,7 +63,17 @@ def _registry(args: argparse.Namespace) -> int:
     return 0
 
 
+def _utf8_streams() -> None:
+    """Output is UTF-8 whatever the console or pipe: on Windows a redirected stdout
+    defaults to the ANSI code page (cp1252), which cannot encode Bangla."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_streams()
     p = argparse.ArgumentParser(prog="esoxs", description="Handwritten text recognition")
     sub = p.add_subparsers(dest="cmd", required=True)
 

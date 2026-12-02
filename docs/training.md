@@ -62,11 +62,24 @@ uv run esoxs dataset build SOURCE /data/esoxs/lines --terms "licence or consent 
 | | TrOCR (`arch: trocr`) | CRNN + CTC (`arch: crnn`) |
 |---|---|---|
 | Start from | A pretrained checkpoint, e.g. `microsoft/trocr-small-handwritten` (required) | ImageNet ResNet-18 trunk |
-| Bangla | Weak: its tokenizer has no Bangla vocabulary and falls back to bytes. The tokens-per-character figure is recorded in `env.json` | Native: the charset is built from the training text |
+| Bangla | Depends on the tokenizer; see below | Native: the charset is built from the training text |
 | Speed on CPU | Slow (beam search) | Fast |
 | N-best | Beam search | Greedy only (one candidate) |
 
-Start with `configs/trocr_small_en.json` for English and mixed lines, and `configs/crnn_bn_en.json` for all languages. Edit `data` and `runs_dir` in them first.
+Start with `configs/trocr_small_en.json` for English lines, and `configs/crnn_bn_en.json` for Bangla, mixed and English. Edit `data` and `runs_dir` in them first.
+
+**TrOCR and Bangla.** Before a TrOCR run starts, every training and validation line is encoded and decoded with the checkpoint's tokenizer. The run is refused if any line comes back changed (unknown or replaced characters) or is longer than `max_length` tokens. The full report goes in `env.json` under `tokenizer`. Measured on 2 Dec 2026 with 16 sample prescription lines:
+
+| Tokenizer | Bangla | Mixed | Verdict |
+|---|---|---|---|
+| `trocr-small-handwritten` (SentencePiece, 64k) | 7/10 lines changed: Bangla digits (১ ২ ৫) and letters such as ঘ become `<unk>`; 5.5% unknown tokens | 2/3 changed (`১+০+১` → `<unk>+<unk>+<unk>`) | English only |
+| `trocr-base-handwritten` (byte-level BPE) | Lossless, about 2 tokens per character, so a long line needs `max_length` above 64 (one 66-character line took 134 tokens) | Lossless | Possible, at a sequence-length cost |
+
+Loading `trocr-small` also needs the `sentencepiece` package, which is not a dependency of Esoxs.
+
+**CRNN and long lines.** CTC needs at least one time step per label, plus one blank between two equal neighbouring labels. Since `x_stride: 8` (see below), the network gives one step per 8 px of line width at the model height. A run records in `env.json` under `ctc` how many lines are too long for their image. During training, those lines are left out of the loss and counted per epoch as `ctc_skipped` in `metrics.jsonl`; they never count as a silent zero loss. If many lines are infeasible, raise `image_height`.
+
+**CRNN checkpoint format.** A CRNN `htr.json` records `x_stride`. New checkpoints use 8, where `layer3` halves only the height. Checkpoints without the field are loaded as 16, the earlier architecture, so they keep working unchanged. The weights have the same shapes in both, but a model trained at one stride is not valid at the other.
 
 ## 4. Training
 
@@ -82,8 +95,8 @@ Each run gets a version id `<arch>-<date>-<config hash>-<data hash>` and a direc
 | File | Contents |
 |---|---|
 | `config.json` | The exact config |
-| `env.json` | Versions, device, git commit, dataset hash and card, tokenizer report |
-| `metrics.jsonl` | Loss and validation CER per epoch, per language |
+| `env.json` | Versions, device, git commit, dataset hash and card, tokenizer report (TrOCR) or CTC feasibility (CRNN) |
+| `metrics.jsonl` | Loss and validation CER per epoch, per language; `ctc_skipped` for CRNN |
 | `best/` | The checkpoint with the lowest validation CER |
 | `model_card.json` | Status `experimental`, plus a warning that the model is not evaluated on independent data |
 
@@ -103,5 +116,7 @@ uv run esoxs registry --models-dir /data/esoxs/models alias general <version>
 ```
 - **Statuses:** `experimental`, then `candidate`, then `rejected` or `retired`.
 - A `candidate` needs an evidence file.
-- Rejected and retired versions cannot be given an alias.
-- The SDK and the API load models by alias (default `general`), version id or path.
+- Rejected and retired versions cannot be given an alias, and they never load: not through an alias set earlier, not by version id, and not by checkpoint path. `esoxs evaluate` refuses them too.
+- `registry.json` is the source of truth for status. A run's `model_card.json` only holds the status the run started with.
+- The SDK and the API load models by alias (default `general`), version id or path. They report the registry's current status. If a running service's model is rejected or retired, the service answers 503 until it is restarted with another model.
+- A checkpoint directory copied out of a registry loads as `untracked`.

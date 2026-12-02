@@ -10,6 +10,7 @@ them only within one model version, and use them to flag text for review, never 
 accept it.
 """
 
+import itertools
 import json
 import unicodedata
 from collections.abc import Iterator
@@ -148,22 +149,66 @@ class TrOCR:
         (path / "htr.json").write_text(json.dumps(meta), encoding="utf-8")
 
 
-def tokenizer_report(tokenizer: Any, lines: list[tuple[str, str]]) -> dict[str, dict[str, float]]:
-    """Tokens per character and unknown-token rate per language. TrOCR's English
-    tokenizer has no Bangla vocabulary: Bangla falls back to bytes (several tokens per
-    character), which costs sequence length and accuracy. Recorded with every run."""
-    out: dict[str, dict[str, float]] = {}
+def tokenizer_report(
+    tokenizer: Any, lines: list[tuple[str, str]], max_length: int | None = None
+) -> dict[str, dict[str, Any]]:
+    """How a TrOCR tokenizer encodes the training text, per language. Recorded with
+    every run; `tokenizer_problems` turns it into reasons to refuse training.
+
+    Tokenizers differ: a byte-level BPE (trocr-base/large) spells Bangla as UTF-8 bytes
+    (several tokens per character, but lossless); a SentencePiece vocabulary
+    (trocr-small) turns characters it lacks into <unk>, which the model can never
+    write back. Only measuring the actual tokenizer tells which.
+
+    - tokens_per_char, unk_rate: sequence cost and unknown tokens.
+    - lines_altered: lines that do not decode back to themselves (characters replaced,
+      dropped or <unk>), with `altered_examples`.
+    - lines_truncated: lines longer than max_length tokens (their label would be cut).
+    """
+    from esoxs.core.postprocessing import clean
+
+    out: dict[str, dict[str, Any]] = {}
     for lang in sorted({lang for _, lang in lines}):
-        texts = [nfc(t) for t, la in lines if la == lang]
+        texts = [clean(t) for t, la in lines if la == lang]
         ids = [tokenizer(t, add_special_tokens=False).input_ids for t in texts]
         chars = sum(len(t) for t in texts) or 1
         tokens = sum(len(i) for i in ids)
         unk = sum(x == tokenizer.unk_token_id for i in ids for x in i)
+        decoded = [
+            clean(
+                tokenizer.decode(i, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            )
+            for i in ids
+        ]
+        altered = [(t, d) for t, d in zip(texts, decoded, strict=True) if t != d]
         out[lang] = {
+            "lines": len(texts),
             "tokens_per_char": round(tokens / chars, 3),
             "unk_rate": round(unk / max(tokens, 1), 4),
+            "lines_altered": len(altered),
+            "altered_examples": [{"text": t, "decoded": d} for t, d in altered[:5]],
+            # +2: the start and end tokens the label carries
+            "lines_truncated": sum(len(i) + 2 > max_length for i in ids) if max_length else 0,
+            "max_tokens": max((len(i) for i in ids), default=0),
         }
     return out
+
+
+def tokenizer_problems(report: dict[str, dict[str, Any]]) -> list[str]:
+    """Why a tokenizer cannot be trained on this text; empty when it can."""
+    problems = []
+    for lang, r in report.items():
+        if r["unk_rate"] > 0 or r["lines_altered"]:
+            problems.append(
+                f"{lang}: {r['lines_altered']}/{r['lines']} lines do not survive the tokenizer "
+                f"(unknown-token rate {r['unk_rate']:.2%}), e.g. {r['altered_examples'][:1]}"
+            )
+        if r["lines_truncated"]:
+            problems.append(
+                f"{lang}: {r['lines_truncated']}/{r['lines']} lines exceed max_length "
+                f"(longest {r['max_tokens']} tokens + 2); raise max_length"
+            )
+    return problems
 
 
 # --- CRNN + CTC -------------------------------------------------------------------------------
@@ -190,20 +235,37 @@ class Charset:
         return "".join(self.chars[i - 1] for i in ids)
 
 
+X_STRIDE = 8  # px of input width per CTC time step; checkpoints before htr.json had it: 16
+LEGACY_X_STRIDE = 16
+
+
 class _CRNNNet(nn.Module):
-    def __init__(self, n_classes: int, pretrained: bool) -> None:
+    def __init__(self, n_classes: int, pretrained: bool, x_stride: int = X_STRIDE) -> None:
         super().__init__()
         from torchvision.models import ResNet18_Weights, resnet18
 
+        if x_stride not in (8, 16):
+            raise ValueError(f"x_stride must be 8 or 16, not {x_stride}")
         r = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
+        if x_stride == 8:
+            # layer3 halves height only. Same weights and shapes, twice the time steps: a
+            # Bangla line is ~3 code points per written glyph and CTC needs one step each.
+            r.layer3[0].conv1.stride = (2, 1)
+            r.layer3[0].downsample[0].stride = (2, 1)
         self.cnn = nn.Sequential(r.conv1, r.bn1, r.relu, r.maxpool, r.layer1, r.layer2, r.layer3)
         self.rnn = nn.LSTM(256, 256, num_layers=2, bidirectional=True, batch_first=True)
         self.fc = nn.Linear(512, n_classes)
 
     def forward(self, x: Tensor) -> Tensor:
-        f = self.cnn(x).mean(2).permute(0, 2, 1)  # (B, T, 256): one step per 16 px of width
+        f = self.cnn(x).mean(2).permute(0, 2, 1)  # (B, T, 256): one step per x_stride px
         out, _ = self.rnn(f)
         return torch.log_softmax(self.fc(out), -1)  # (B, T, C)
+
+
+def ctc_steps_needed(ids: list[int]) -> int:
+    """Fewest time steps CTC needs for a target: one per label plus a blank between
+    each pair of equal neighbours ("aa" needs a-blank-a)."""
+    return len(ids) + sum(a == b for a, b in itertools.pairwise(ids))
 
 
 _MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
@@ -211,18 +273,35 @@ _STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
 
 class CRNN:
+    """Lines whose target needs more CTC steps than the image gives cannot be learned.
+    They are left out of the loss (never turned into a silent zero) and counted in
+    `ctc_skipped`, which training logs per epoch."""
+
     arch = "crnn"
 
-    def __init__(self, charset: Charset, height: int = 64, pretrained: bool = True) -> None:
+    def __init__(
+        self,
+        charset: Charset,
+        height: int = 64,
+        pretrained: bool = True,
+        x_stride: int = X_STRIDE,
+    ) -> None:
         self.charset = charset
         self.height = height
-        self.net = _CRNNNet(len(charset), pretrained)
-        self.ctc = nn.CTCLoss(blank=0, zero_infinity=True)
+        self.x_stride = x_stride
+        self.net = _CRNNNet(len(charset), pretrained, x_stride)
+        self.ctc = nn.CTCLoss(blank=0, reduction="none", zero_infinity=False)
+        self.ctc_skipped = 0
 
     @classmethod
     def load(cls, path: Path) -> "CRNN":
         meta = json.loads((path / "htr.json").read_text(encoding="utf-8"))
-        model = cls(Charset(meta["charset"]), meta["height"], pretrained=False)
+        model = cls(
+            Charset(meta["charset"]),
+            meta["height"],
+            pretrained=False,
+            x_stride=meta.get("x_stride", LEGACY_X_STRIDE),
+        )
         model.net.load_state_dict(
             torch.load(path / "model.pt", map_location="cpu", weights_only=True)
         )
@@ -241,38 +320,63 @@ class CRNN:
     def train(self, mode: bool = True) -> None:
         self.net.train(mode)
 
-    def _batch(self, images: list[Image.Image]) -> Tensor:
-        """Same height, aspect kept, padded with white to the widest line in the batch."""
-        resized = []
-        for img in images:
-            w, h = img.size
-            width = max(32, min(2048, round(w * self.height / max(h, 1))))
-            resized.append(
-                img.convert("RGB").resize((width, self.height), Image.Resampling.BILINEAR)
+    def width(self, size: tuple[int, int]) -> int:
+        """Input width of a line image of this (w, h) after scaling to the model height."""
+        w, h = size
+        return max(32, min(2048, round(w * self.height / max(h, 1))))
+
+    def steps(self, width: int) -> int:
+        """CTC time steps the network produces for an input this wide: four stride-2
+        stages (conv1, maxpool, layer2, layer3) with layer3 at stride 1 when x_stride is 8;
+        each rounds up (kernel 2p+1, padding p)."""
+        for stride in (2, 2, 2, 2 if self.x_stride == 16 else 1):
+            width = -(-width // stride)
+        return width
+
+    def feasible(self, size: tuple[int, int], text: str) -> bool:
+        return self.steps(self.width(size)) >= ctc_steps_needed(self.charset.encode(text))
+
+    def _batch(self, images: list[Image.Image]) -> tuple[Tensor, list[int]]:
+        """Same height, aspect kept, padded with white to the widest line in the batch;
+        with each line's own width before padding."""
+        resized = [
+            img.convert("RGB").resize(
+                (self.width(img.size), self.height), Image.Resampling.BILINEAR
             )
-        width = max(i.size[0] for i in resized)
-        batch = torch.ones(len(resized), 3, self.height, width)
+            for img in images
+        ]
+        widths = [i.size[0] for i in resized]
+        batch = torch.ones(len(resized), 3, self.height, max(widths))
         for n, img in enumerate(resized):
             t = torch.frombuffer(bytearray(img.tobytes()), dtype=torch.uint8)
             t = t.view(self.height, img.size[0], 3).permute(2, 0, 1).float() / 255
             batch[n, :, :, : img.size[0]] = t
-        return ((batch - _MEAN) / _STD).to(self.device)
+        return ((batch - _MEAN) / _STD).to(self.device), widths
 
     def loss(self, images: list[Image.Image], texts: list[str]) -> Tensor:
-        logp = self.net(self._batch(images))  # (B, T, C)
-        targets = [torch.tensor(self.charset.encode(t), dtype=torch.long) for t in texts]
-        return self.ctc(  # type: ignore[no-any-return]
-            logp.permute(1, 0, 2),
-            torch.cat(targets).to(self.device),
-            torch.full((len(texts),), logp.shape[1], dtype=torch.long),
-            torch.tensor([len(t) for t in targets], dtype=torch.long),
+        pixels, widths = self._batch(images)
+        logp = self.net(pixels)  # (B, T, C)
+        targets = [self.charset.encode(t) for t in texts]
+        # Each line's own steps: the white padding to the batch width is not its input.
+        steps = [min(self.steps(w), logp.shape[1]) for w in widths]
+        keep = [i for i, t in enumerate(targets) if steps[i] >= ctc_steps_needed(t)]
+        self.ctc_skipped += len(targets) - len(keep)
+        if not keep:  # every line too long for its image: no gradient, counted above
+            return logp.sum() * 0.0
+        losses = self.ctc(
+            logp[keep].permute(1, 0, 2),
+            torch.tensor([i for k in keep for i in targets[k]], dtype=torch.long).to(self.device),
+            torch.tensor([steps[k] for k in keep], dtype=torch.long),
+            torch.tensor([len(targets[k]) for k in keep], dtype=torch.long),
         )
+        lengths = torch.tensor([max(len(targets[k]), 1) for k in keep], device=losses.device)
+        return (losses / lengths).mean()  # the same scale as CTCLoss(reduction="mean")
 
     @torch.no_grad()
     def predict(self, images: list[Image.Image], nbest: int = 1) -> list[Prediction]:
         """Greedy CTC decoding; n-best is the single best path. ponytail: greedy only;
         add prefix beam search when n-best from CRNN is needed for matching."""
-        logp = self.net(self._batch(images))
+        logp = self.net(self._batch(images)[0])
         best, idx = logp.max(-1)
         out: list[Prediction] = []
         for b in range(len(images)):
@@ -289,5 +393,10 @@ class CRNN:
     def save(self, path: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)
         torch.save(self.net.state_dict(), path / "model.pt")
-        meta = {"arch": self.arch, "height": self.height, "charset": self.charset.chars}
+        meta = {
+            "arch": self.arch,
+            "height": self.height,
+            "x_stride": self.x_stride,
+            "charset": self.charset.chars,
+        }
         (path / "htr.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")

@@ -14,6 +14,7 @@ import json
 import platform
 import random
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +23,15 @@ from typing import Any
 import torch
 from PIL import Image
 
-from esoxs.core.recognition import Recogniser, TrOCR, build, nfc, tokenizer_report
+from esoxs.core.recognition import (
+    CRNN,
+    Recogniser,
+    TrOCR,
+    build,
+    nfc,
+    tokenizer_problems,
+    tokenizer_report,
+)
 from esoxs.models.model_config import load_config
 from esoxs.training.dataset import Line, augment, dataset_hash, load_lines
 
@@ -61,6 +70,21 @@ def score_lines(model: Recogniser, lines: list[Line], batch_size: int) -> dict[s
     }
 
 
+def ctc_report(model: CRNN, train: list[Line], val: list[Line]) -> dict[str, Any]:
+    """Lines whose transcription needs more CTC time steps than their image gives.
+    Augmentation changes widths slightly, so the loss also checks every batch."""
+    out: dict[str, Any] = {"x_stride": model.x_stride, "height": model.height}
+    for name, lines in (("train", train), ("val", val)):
+        bad = []
+        for x in lines:
+            with Image.open(x.image) as img:  # reads the header only
+                if not model.feasible(img.size, x.text):
+                    bad.append(x.id)
+        out[f"{name}_infeasible"] = len(bad)
+        out[f"{name}_infeasible_ids"] = bad[:20]
+    return out
+
+
 def _git_commit() -> str:
     try:
         out = subprocess.run(
@@ -91,10 +115,33 @@ def run(config: Path | dict[str, Any]) -> Path:
     # Same config on the same data gives the same id; never overwrite an earlier run.
     version = f"{cfg['arch']}-{datetime.now(UTC):%Y%m%d}-{cfg_hash[:6]}-{data_hash[:6]}"
     run_dir = Path(cfg["runs_dir"]) / version
-    run_dir.mkdir(parents=True, exist_ok=False)  # never overwrite a run
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model = build(cfg, [x.text for x in train_lines])
+    checks: dict[str, Any] = {}
+    if isinstance(model, TrOCR):
+        checks["tokenizer"] = tokenizer_report(
+            model.processor.tokenizer,
+            [(x.text, x.language) for x in train_lines + val_lines],
+            cfg["max_length"],
+        )
+        problems = tokenizer_problems(checks["tokenizer"])
+        if problems:
+            raise SystemExit(
+                "The tokenizer cannot represent this training text; a model trained on it "
+                "would learn replaced or cut labels. Train these languages with crnn, use a "
+                "tokenizer that covers them, or leave them out with `languages`.\n"
+                + "\n".join(problems)
+            )
+    if isinstance(model, CRNN):
+        checks["ctc"] = ctc_report(model, train_lines, val_lines)
+        if checks["ctc"]["train_infeasible"]:
+            print(
+                f"warning: {checks['ctc']['train_infeasible']} training lines are too long "
+                "for their image width; they are left out of the loss. See env.json `ctc`.",
+                file=sys.stderr,
+            )
+    run_dir.mkdir(parents=True, exist_ok=False)  # never overwrite a run
     model.to(device)
     env: dict[str, Any] = {
         "version": version,
@@ -107,11 +154,8 @@ def run(config: Path | dict[str, Any]) -> Path:
         if (data / "dataset.json").is_file()
         else None,
         "lines": {"train": len(train_lines), "val": len(val_lines)},
+        **checks,
     }
-    if isinstance(model, TrOCR):
-        env["tokenizer"] = tokenizer_report(
-            model.processor.tokenizer, [(x.text, x.language) for x in train_lines]
-        )
     (run_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     (run_dir / "env.json").write_text(
         json.dumps(env, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -132,6 +176,8 @@ def run(config: Path | dict[str, Any]) -> Path:
     with (run_dir / "metrics.jsonl").open("a", encoding="utf-8") as log:
         for epoch in range(1, cfg["epochs"] + 1):
             model.train(True)
+            if isinstance(model, CRNN):
+                model.ctc_skipped = 0
             order = train_lines[:]
             rng.shuffle(order)
             started, losses = time.monotonic(), []
@@ -158,6 +204,8 @@ def run(config: Path | dict[str, Any]) -> Path:
                 "epoch": epoch, "step": step, "loss": round(sum(losses) / len(losses), 4),
                 "val": val, "seconds": round(time.monotonic() - started, 1),
             }  # fmt: skip
+            if isinstance(model, CRNN):
+                row["ctc_skipped"] = model.ctc_skipped  # lines too long for their image
             log.write(json.dumps(row) + "\n")
             log.flush()
             print(json.dumps(row))

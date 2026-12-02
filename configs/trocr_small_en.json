@@ -3,7 +3,7 @@
   "pretrained": "microsoft/trocr-small-handwritten",
   "data": "/data/esoxs/lines",
   "runs_dir": "/data/esoxs/models",
-  "languages": ["en", "mixed"],
+  "languages": ["en"],
   "epochs": 20,
   "batch_size": 16,
   "lr": 5e-05,
