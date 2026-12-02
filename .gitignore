@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.ruff_cache/
+.pytest_cache/
+# Model weights and data never go in source control.
+checkpoints/*
+!checkpoints/.gitkeep
+runs/
+data/
+*.pt
+*.safetensors
+*.bin
+*.onnx
